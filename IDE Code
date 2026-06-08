@@ -1,0 +1,235 @@
+#include <WiFi.h>
+#include <WebServer.h>
+
+const char* AP_SSID     = "ESP32-Chat";   // Wi-Fi network name
+const char* AP_PASSWORD = "12345678";     // Min 8 chars  (leave "" for open network)
+
+
+#define MAX_MESSAGES  100
+#define MAX_MSG_LEN   200
+
+struct Message {
+  String sender;
+  String text;
+  String timestamp;   
+};
+
+Message chatLog[MAX_MESSAGES];
+int     msgCount  = 0;
+int     msgHead   = 0;   
+
+WebServer server(80);
+
+
+String getTime() {
+  unsigned long s = millis() / 1000;
+  unsigned long m = s / 60;
+  unsigned long h = m / 60;
+  char buf[6];
+  snprintf(buf, sizeof(buf), "%02lu:%02lu", h % 24, m % 60);
+  return String(buf);
+}
+
+
+void addMessage(const String& sender, const String& text) {
+  int idx = (msgHead + msgCount) % MAX_MESSAGES;
+  chatLog[idx].sender    = sender;
+  chatLog[idx].text      = text;
+  chatLog[idx].timestamp = getTime();
+
+  if (msgCount < MAX_MESSAGES) {
+    msgCount++;
+  } else {
+    msgHead = (msgHead + 1) % MAX_MESSAGES;  
+  }
+}
+
+String buildPage() {
+  String html = R"rawhtml(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 Chat</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, sans-serif; background: #f0f2f5;
+         display: flex; flex-direction: column; height: 100vh; }
+  header { background: #1a73e8; color: #fff; padding: 12px 16px;
+           font-size: 17px; font-weight: 600; letter-spacing: .3px; }
+  header span { font-size: 12px; font-weight: 400; opacity: .8; margin-left: 8px; }
+  #chat { flex: 1; overflow-y: auto; padding: 12px 16px;
+          display: flex; flex-direction: column; gap: 8px; }
+  .bubble { max-width: 80%; padding: 9px 13px; border-radius: 18px;
+            font-size: 14px; line-height: 1.5; word-break: break-word; }
+  .bubble.me   { background: #1a73e8; color: #fff;
+                 align-self: flex-end; border-bottom-right-radius: 4px; }
+  .bubble.them { background: #fff; color: #222;
+                 align-self: flex-start; border-bottom-left-radius: 4px;
+                 box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+  .meta { font-size: 11px; opacity: .6; margin-top: 3px; }
+  .bubble.me   .meta { text-align: right; }
+  #footer { padding: 10px 12px; background: #fff;
+            border-top: 1px solid #e0e0e0;
+            display: flex; gap: 8px; align-items: center; }
+  #footer input { flex: 1; border: 1px solid #dadce0; border-radius: 22px;
+                  padding: 9px 14px; font-size: 14px; outline: none; }
+  #footer input:focus { border-color: #1a73e8; }
+  #footer button { background: #1a73e8; color: #fff; border: none;
+                   border-radius: 50%; width: 40px; height: 40px;
+                   font-size: 20px; cursor: pointer; flex-shrink: 0; }
+  #footer button:active { background: #1557b0; }
+  #nameWrap { display: flex; gap: 8px; align-items: center; margin-right: 4px; }
+  #nameInput { border: 1px solid #dadce0; border-radius: 22px;
+               padding: 9px 12px; font-size: 13px; width: 90px; outline: none; }
+  #nameInput:focus { border-color: #1a73e8; }
+  .empty { color: #aaa; font-size: 14px; text-align: center; margin: auto; }
+</style>
+</head>
+<body>
+<header> ESP32 Chat <span id="counter"></span></header>
+<div id="chat"><p class="empty" id="emptyMsg">No messages yet — say hello!</p></div>
+<div id="footer">
+  <div id="nameWrap">
+    <input id="nameInput" type="text" placeholder="Name" maxlength="16" value="Guest">
+  </div>
+  <input id="msgInput" type="text" placeholder="Type a message…" maxlength="180" autocomplete="off">
+  <button onclick="sendMsg()" title="Send">➤</button>
+</div>
+
+<script>
+  const chat = document.getElementById('chat');
+  const empty = document.getElementById('emptyMsg');
+  const counter = document.getElementById('counter');
+  let lastCount = 0;
+
+  function appendBubble(sender, text, time, isMe) {
+    if (empty) empty.remove();
+    const div = document.createElement('div');
+    div.className = 'bubble ' + (isMe ? 'me' : 'them');
+    div.innerHTML = '<div>' + escHtml(text) + '</div>'
+                  + '<div class="meta">' + escHtml(sender) + ' · ' + escHtml(time) + '</div>';
+    chat.appendChild(div);
+  }
+
+  function escHtml(s) {
+    return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+
+  function fetchMessages() {
+    fetch('/messages?since=' + lastCount)
+      .then(r => r.json())
+      .then(data => {
+        if (data.messages && data.messages.length) {
+          const myName = document.getElementById('nameInput').value.trim();
+          data.messages.forEach(m => {
+            appendBubble(m.sender, m.text, m.time, m.sender === myName);
+          });
+          lastCount = data.total;
+          counter.textContent = lastCount + ' msg' + (lastCount !== 1 ? 's' : '');
+          chat.scrollTop = chat.scrollHeight;
+        }
+      })
+      .catch(() => {});
+  }
+
+  function sendMsg() {
+    const name = document.getElementById('nameInput').value.trim() || 'Guest';
+    const msg  = document.getElementById('msgInput').value.trim();
+    if (!msg) return;
+    document.getElementById('msgInput').value = '';
+    fetch('/send?name=' + encodeURIComponent(name) + '&msg=' + encodeURIComponent(msg))
+      .then(() => fetchMessages());
+  }
+
+  document.getElementById('msgInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') sendMsg();
+  });
+
+  fetchMessages();
+  setInterval(fetchMessages, 2000);
+</script>
+</body>
+</html>
+)rawhtml";
+  return html;
+}
+
+
+void handleRoot() {
+  server.send(200, "text/html", buildPage());
+}
+
+
+void handleMessages() {
+  int since = 0;
+  if (server.hasArg("since")) since = server.arg("since").toInt();
+
+  String json = "{\"total\":" + String(msgCount) + ",\"messages\":[";
+  bool first = true;
+
+  for (int i = since; i < msgCount; i++) {
+    int idx = (msgHead + i) % MAX_MESSAGES;
+    if (!first) json += ",";
+    first = false;
+    json += "{\"sender\":\"" + chatLog[idx].sender + "\","
+          + "\"text\":\""   + chatLog[idx].text    + "\","
+          + "\"time\":\""   + chatLog[idx].timestamp + "\"}";
+  }
+
+  json += "]}";
+  server.send(200, "application/json", json);
+}
+
+// ── Route: /send?name=X&msg=Y 
+void handleSend() {
+  if (server.hasArg("name") && server.hasArg("msg")) {
+    String sender = server.arg("name");
+    String text   = server.arg("msg");
+
+    // Basic sanity limits
+    if (sender.length() > 16)  sender = sender.substring(0, 16);
+    if (text.length()   > MAX_MSG_LEN) text = text.substring(0, MAX_MSG_LEN);
+
+    if (sender.length() && text.length()) {
+      addMessage(sender, text);
+    }
+  }
+  server.send(200, "text/plain", "ok");
+}
+
+// ── Setup 
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  // Start access point
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+
+  IPAddress ip = WiFi.softAPIP();
+  Serial.println("\n=== ESP32 Chat Server ===");
+  Serial.print("SSID     : "); Serial.println(AP_SSID);
+  Serial.print("Password : "); Serial.println(AP_PASSWORD);
+  Serial.print("Open     : http://"); Serial.println(ip);
+
+  // Register routes
+  server.on("/",        handleRoot);
+  server.on("/messages",handleMessages);
+  server.on("/send",    handleSend);
+  server.onNotFound([]() {
+    server.sendHeader("Location", "/");
+    server.send(302, "text/plain", "");
+  });
+
+  server.begin();
+  Serial.println("HTTP server started.");
+
+  addMessage("ESP32", "Chat server is online. Say hello!");
+}
+
+// ── Loop 
+void loop() {
+  server.handleClient();
+}
